@@ -90,10 +90,18 @@ static GBitmap *copy_gbitmap(const GBitmap *src) {
   for (uint16_t y = 0; y < (uint16_t)size.h; y++) {
     const GBitmapDataRowInfo srow = gbitmap_get_data_row_info(src, y);
     const GBitmapDataRowInfo drow = gbitmap_get_data_row_info(copy, y);
-    const size_t nbytes = (size_t)(srow.max_x - srow.min_x + 1);
-    if (nbytes > 0) {
-      memcpy(drow.data, srow.data, nbytes);
-    }
+    if (!srow.data || !drow.data) continue;
+
+    // Row info points at column 0; circular rows are only valid in min_x..max_x.
+    int16_t min_x = srow.min_x;
+    int16_t max_x = srow.max_x;
+    if (drow.min_x > min_x) min_x = drow.min_x;
+    if (drow.max_x < max_x) max_x = drow.max_x;
+    if (min_x < 0) min_x = 0;
+    if (max_x < min_x) continue;
+
+    const size_t nbytes = (size_t)(max_x - min_x + 1);
+    memcpy(drow.data + min_x, srow.data + min_x, nbytes);
   }
   return copy;
 }
