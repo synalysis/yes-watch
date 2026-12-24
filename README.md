@@ -67,14 +67,18 @@ The phone companion provides a simple config page:
 - “**Use Internet (MET Norway) for rise/set**” (preferred; falls back to local computation on failure)
 - **Units**: metric (Celsius, km/h) or imperial (Fahrenheit, mph), defaulting from the existing location heuristic
 - **Corner update cycle**: 5s, 10s, 30s, or 60s
+- **Corner readings**: one or more readings per corner; they cycle at the selected frequency. Defaults match the original corners (Bluetooth/battery/steps, date, weather, tide/altitude/sun/moon). Built-in watch settings, preferences, and per-item notification or calendar dumps are not listed. Other installed plugins can still add readings.
 - **Display mode**: Normal, Minimalism, or Strict Minimalism
 - **Golden/Blue Hour**: None, Lined (dashed spokes from the hand hub), or Full (filled wedges)
+
+Weather prefers the built-in Pebble weather plugin and falls back to Open-Meteo. Sun, moon, tide, and altitude are also published as a bundled plugin for other faces.
 
 ## Code layout
 
 - `src/c/pebble-yes-watch.c`: app lifecycle, AppMessage receive, persistence
 - `src/c/yes_draw.c`: all rendering (rings, wedges, hand, moon disk, loading screen)
 - `src/c/yes_astro.c`: watch-side sunrise/sunset fallback (fixed-point, libm-free)
-- `src/pkjs/index.js`: phone-side GPS, MET Norway fetch (preferred), local astro fallback, geofencing
+- `src/pkjs/index.js`: phone-side GPS, weather plugin / Open-Meteo, MET Norway fetch (preferred), local astro fallback, geofencing, corner configuration
+- `src/plugin/index.js`: bundled plugin exposing astronomy, tide, and altitude
 
 

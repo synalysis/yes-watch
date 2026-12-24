@@ -37,6 +37,7 @@ enum {
   PERSIST_FLUSH_TIDE = 1 << 4,
   PERSIST_FLUSH_ALT = 1 << 5,
   PERSIST_FLUSH_WEATHER = 1 << 6,
+  PERSIST_FLUSH_CORNERS = 1 << 7,
 };
 
 #define FALLBACK_INITIAL_MS 5000
@@ -126,6 +127,13 @@ enum {
   PERSIST_WEATHER_PRECIP_X10 = 166,
   PERSIST_WEATHER_UV_X10 = 167,
   PERSIST_WEATHER_PRESSURE_HPA_X10 = 168,
+  PERSIST_WEATHER_PRECIP_IS_PCT = 169,
+
+  PERSIST_CORNER_TL = 180,
+  PERSIST_CORNER_TR = 181,
+  PERSIST_CORNER_BL = 182,
+  PERSIST_CORNER_BR = 183,
+  PERSIST_PLUGIN_TEXT0 = 190,
 };
 
 static GeoLoc s_home;
@@ -183,8 +191,11 @@ static bool s_weather_is_f;
 static int16_t s_weather_wind_spd_x10;
 static int16_t s_weather_wind_dir_deg;
 static int16_t s_weather_precip_x10;
+static bool s_weather_precip_is_pct;
 static int16_t s_weather_uv_x10;
 static int16_t s_weather_pressure_hpa_x10;
+
+static YesCornerState s_corners;
 
 static int s_last_calc_year = -1;
 static int s_last_calc_month = -1;
@@ -211,6 +222,35 @@ static uint32_t s_fallback_delay_ms = FALLBACK_INITIAL_MS;
 static int normalize_ui_update_interval_sec(int sec) {
   if (sec == 10 || sec == 30 || sec == 60) return sec;
   return 5;
+}
+
+static void copy_corner_spec(char *dst, const char *src, const char *fallback) {
+  const char *use = (src && src[0]) ? src : fallback;
+  strncpy(dst, use, YES_CORNER_SPEC_LEN - 1);
+  dst[YES_CORNER_SPEC_LEN - 1] = '\0';
+}
+
+static void load_corner_defaults(void) {
+  copy_corner_spec(s_corners.tl, NULL, YES_CORNER_DEFAULT_TL);
+  copy_corner_spec(s_corners.tr, NULL, YES_CORNER_DEFAULT_TR);
+  copy_corner_spec(s_corners.bl, NULL, YES_CORNER_DEFAULT_BL);
+  copy_corner_spec(s_corners.br, NULL, YES_CORNER_DEFAULT_BR);
+  for (int i = 0; i < YES_PLUGIN_SLOT_COUNT; i++) {
+    s_corners.plugin_text[i][0] = '\0';
+  }
+}
+
+static void load_corners_from_persist(void) {
+  load_corner_defaults();
+  if (persist_exists(PERSIST_CORNER_TL)) persist_read_string(PERSIST_CORNER_TL, s_corners.tl, sizeof(s_corners.tl));
+  if (persist_exists(PERSIST_CORNER_TR)) persist_read_string(PERSIST_CORNER_TR, s_corners.tr, sizeof(s_corners.tr));
+  if (persist_exists(PERSIST_CORNER_BL)) persist_read_string(PERSIST_CORNER_BL, s_corners.bl, sizeof(s_corners.bl));
+  if (persist_exists(PERSIST_CORNER_BR)) persist_read_string(PERSIST_CORNER_BR, s_corners.br, sizeof(s_corners.br));
+  for (int i = 0; i < YES_PLUGIN_SLOT_COUNT; i++) {
+    if (persist_exists(PERSIST_PLUGIN_TEXT0 + i)) {
+      persist_read_string(PERSIST_PLUGIN_TEXT0 + i, s_corners.plugin_text[i], sizeof(s_corners.plugin_text[i]));
+    }
+  }
 }
 
 static const GeoLoc* active_loc(void) {
@@ -318,8 +358,18 @@ static void persist_flush_now(void) {
     persist_write_int(PERSIST_WEATHER_WIND_SPD_X10, s_weather_wind_spd_x10);
     persist_write_int(PERSIST_WEATHER_WIND_DIR_DEG, s_weather_wind_dir_deg);
     persist_write_int(PERSIST_WEATHER_PRECIP_X10, s_weather_precip_x10);
+    persist_write_int(PERSIST_WEATHER_PRECIP_IS_PCT, s_weather_precip_is_pct ? 1 : 0);
     persist_write_int(PERSIST_WEATHER_UV_X10, s_weather_uv_x10);
     persist_write_int(PERSIST_WEATHER_PRESSURE_HPA_X10, s_weather_pressure_hpa_x10);
+  }
+  if (mask & PERSIST_FLUSH_CORNERS) {
+    persist_write_string(PERSIST_CORNER_TL, s_corners.tl);
+    persist_write_string(PERSIST_CORNER_TR, s_corners.tr);
+    persist_write_string(PERSIST_CORNER_BL, s_corners.bl);
+    persist_write_string(PERSIST_CORNER_BR, s_corners.br);
+    for (int i = 0; i < YES_PLUGIN_SLOT_COUNT; i++) {
+      persist_write_string(PERSIST_PLUGIN_TEXT0 + i, s_corners.plugin_text[i]);
+    }
   }
 
   s_persist_flush_mask = 0;
@@ -484,6 +534,13 @@ static void inbox_received(DictionaryIterator *iter, void *context) {
   Tuple *t_w_precip = dict_find(iter, MESSAGE_KEY_KEY_WEATHER_PRECIP_X10);
   Tuple *t_w_uv = dict_find(iter, MESSAGE_KEY_KEY_WEATHER_UV_X10);
   Tuple *t_w_p = dict_find(iter, MESSAGE_KEY_KEY_WEATHER_PRESSURE_HPA_X10);
+  Tuple *t_w_precip_pct = dict_find(iter, MESSAGE_KEY_KEY_WEATHER_PRECIP_IS_PCT);
+  Tuple *t_corner_tl = dict_find(iter, MESSAGE_KEY_KEY_CORNER_TL);
+  Tuple *t_corner_tr = dict_find(iter, MESSAGE_KEY_KEY_CORNER_TR);
+  Tuple *t_corner_bl = dict_find(iter, MESSAGE_KEY_KEY_CORNER_BL);
+  Tuple *t_corner_br = dict_find(iter, MESSAGE_KEY_KEY_CORNER_BR);
+  Tuple *t_plugin_slot = dict_find(iter, MESSAGE_KEY_KEY_PLUGIN_SLOT);
+  Tuple *t_plugin_text = dict_find(iter, MESSAGE_KEY_KEY_PLUGIN_TEXT);
   Tuple *t_use_internet = dict_find(iter, MESSAGE_KEY_KEY_USE_INTERNET_FALLBACK);
   Tuple *t_ui_update_interval = dict_find(iter, MESSAGE_KEY_KEY_UI_UPDATE_INTERVAL_SEC);
   Tuple *t_language = dict_find(iter, MESSAGE_KEY_KEY_LANGUAGE);
@@ -710,6 +767,47 @@ static void inbox_received(DictionaryIterator *iter, void *context) {
     changed = true;
     corner_changed = true;
   }
+  if (t_w_precip_pct) {
+    s_weather_precip_is_pct = (t_w_precip_pct->value->uint8 != 0);
+    s_have_weather = true;
+    schedule_persist_flush(PERSIST_FLUSH_WEATHER);
+    changed = true;
+    corner_changed = true;
+  }
+  if (t_corner_tl) {
+    copy_corner_spec(s_corners.tl, t_corner_tl->value->cstring, YES_CORNER_DEFAULT_TL);
+    schedule_persist_flush(PERSIST_FLUSH_CORNERS);
+    changed = true;
+    corner_changed = true;
+  }
+  if (t_corner_tr) {
+    copy_corner_spec(s_corners.tr, t_corner_tr->value->cstring, YES_CORNER_DEFAULT_TR);
+    schedule_persist_flush(PERSIST_FLUSH_CORNERS);
+    changed = true;
+    corner_changed = true;
+  }
+  if (t_corner_bl) {
+    copy_corner_spec(s_corners.bl, t_corner_bl->value->cstring, YES_CORNER_DEFAULT_BL);
+    schedule_persist_flush(PERSIST_FLUSH_CORNERS);
+    changed = true;
+    corner_changed = true;
+  }
+  if (t_corner_br) {
+    copy_corner_spec(s_corners.br, t_corner_br->value->cstring, YES_CORNER_DEFAULT_BR);
+    schedule_persist_flush(PERSIST_FLUSH_CORNERS);
+    changed = true;
+    corner_changed = true;
+  }
+  if (t_plugin_slot && t_plugin_text) {
+    const int slot = (int)t_plugin_slot->value->uint8;
+    if (slot >= 0 && slot < YES_PLUGIN_SLOT_COUNT) {
+      strncpy(s_corners.plugin_text[slot], t_plugin_text->value->cstring, YES_PLUGIN_TEXT_LEN - 1);
+      s_corners.plugin_text[slot][YES_PLUGIN_TEXT_LEN - 1] = '\0';
+      schedule_persist_flush(PERSIST_FLUSH_CORNERS);
+      changed = true;
+      corner_changed = true;
+    }
+  }
   if (t_w_uv) {
     s_weather_uv_x10 = (int16_t)t_w_uv->value->int32;
     s_have_weather = true;
@@ -757,6 +855,7 @@ static bool ui_timer_needed(void) {
   if (s_battery_alert) return true;
   if (s_alt_valid) return true;
   if (s_home.valid && (s_sun_home.valid || s_moon_home.valid || s_have_moon_phase)) return true;
+  if (s_corners.tl[0] || s_corners.tr[0] || s_corners.bl[0] || s_corners.br[0]) return true;
   return false;
 }
 
@@ -983,6 +1082,7 @@ static void corner_update_proc(Layer *layer, GContext *ctx) {
                    s_weather_wind_spd_x10,
                    s_weather_wind_dir_deg,
                    s_weather_precip_x10,
+                   s_weather_precip_is_pct,
                    s_weather_uv_x10,
                    s_weather_pressure_hpa_x10,
                    s_have_moon_phase,
@@ -991,7 +1091,8 @@ static void corner_update_proc(Layer *layer, GContext *ctx) {
                    s_display_mode,
                    active_loc(),
                    active_sun(),
-                   active_moon());
+                   active_moon(),
+                   &s_corners);
 }
 #endif
 
@@ -1115,8 +1216,10 @@ static void prv_init(void) {
   s_weather_wind_spd_x10 = 0;
   s_weather_wind_dir_deg = 0;
   s_weather_precip_x10 = 0;
+  s_weather_precip_is_pct = false;
   s_weather_uv_x10 = 0;
   s_weather_pressure_hpa_x10 = 0;
+  load_corners_from_persist();
   if (persist_exists(PERSIST_WEATHER_TEMP_C10) && persist_exists(PERSIST_WEATHER_CODE)) {
     s_weather_temp_c10 = (int16_t)persist_read_int(PERSIST_WEATHER_TEMP_C10);
     s_weather_code = (uint8_t)persist_read_int(PERSIST_WEATHER_CODE);
@@ -1125,6 +1228,7 @@ static void prv_init(void) {
     s_weather_wind_spd_x10 = persist_exists(PERSIST_WEATHER_WIND_SPD_X10) ? (int16_t)persist_read_int(PERSIST_WEATHER_WIND_SPD_X10) : 0;
     s_weather_wind_dir_deg = persist_exists(PERSIST_WEATHER_WIND_DIR_DEG) ? (int16_t)persist_read_int(PERSIST_WEATHER_WIND_DIR_DEG) : 0;
     s_weather_precip_x10 = persist_exists(PERSIST_WEATHER_PRECIP_X10) ? (int16_t)persist_read_int(PERSIST_WEATHER_PRECIP_X10) : 0;
+    s_weather_precip_is_pct = persist_exists(PERSIST_WEATHER_PRECIP_IS_PCT) ? (persist_read_int(PERSIST_WEATHER_PRECIP_IS_PCT) != 0) : false;
     s_weather_uv_x10 = persist_exists(PERSIST_WEATHER_UV_X10) ? (int16_t)persist_read_int(PERSIST_WEATHER_UV_X10) : 0;
     s_weather_pressure_hpa_x10 = persist_exists(PERSIST_WEATHER_PRESSURE_HPA_X10) ? (int16_t)persist_read_int(PERSIST_WEATHER_PRESSURE_HPA_X10) : 0;
     s_have_weather = true;
@@ -1171,7 +1275,7 @@ static void prv_init(void) {
   }
 
   app_message_register_inbox_received(inbox_received);
-  app_message_open(256, 256);
+  app_message_open(512, 256);
 
   s_window = window_create();
   window_set_click_config_provider(s_window, click_config_provider);

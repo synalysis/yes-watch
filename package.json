@@ -1,8 +1,13 @@
 {
   "name": "pebble-yes-watch",
   "author": "Andreas Pehnack",
-  "version": "1.3.3",
-  "keywords": ["yes watch", "moon phase", "sunrise", "sunset"],
+  "version": "1.4.0",
+  "keywords": [
+    "yes watch",
+    "moon phase",
+    "sunrise",
+    "sunset"
+  ],
   "private": true,
   "scripts": {
     "screenshot": "scripts/screenshot.sh",
@@ -33,13 +38,89 @@
     "watchapp": {
       "watchface": true
     },
+    "usesPermissions": [
+      {
+        "name": "Location",
+        "reason": "To compute sun, moon, tides, and weather where you are",
+        "required": true
+      },
+      {
+        "name": "Health",
+        "reason": "To show today's step count in a corner",
+        "required": false
+      },
+      {
+        "name": "Calendar",
+        "reason": "To show your next calendar event in a corner",
+        "required": false
+      },
+      {
+        "name": "Notifications",
+        "reason": "To show a recent notification in a corner",
+        "required": false
+      },
+      {
+        "name": "ReadMusic",
+        "reason": "To show the current track in a corner",
+        "required": false
+      },
+      {
+        "name": "ReadWatchSettings",
+        "reason": "To show individual watch settings in a corner",
+        "required": false
+      },
+      {
+        "name": "ReadApps",
+        "reason": "To show the app assigned to a Quick Launch button",
+        "required": false
+      },
+      {
+        "name": "Internet",
+        "parameters": {
+          "domains": [
+            "api.met.no"
+          ]
+        },
+        "reason": "To fetch sunrise, sunset, moonrise, and moonset",
+        "required": false
+      },
+      {
+        "name": "Internet",
+        "parameters": {
+          "domains": [
+            "api.open-meteo.com"
+          ]
+        },
+        "reason": "To fetch weather when the built-in weather plugin is unavailable",
+        "required": false
+      },
+      {
+        "name": "Internet",
+        "parameters": {
+          "domains": [
+            "api.tidesandcurrents.noaa.gov"
+          ]
+        },
+        "reason": "To fetch nearby tide predictions",
+        "required": false
+      },
+      {
+        "name": "Internet",
+        "parameters": {
+          "domains": [
+            "nominatim.openstreetmap.org"
+          ]
+        },
+        "reason": "To show the closest city on the settings page",
+        "required": false
+      }
+    ],
     "messageKeys": [
       "KEY_REQUEST_LOC",
       "KEY_LAT_E6",
       "KEY_LON_E6",
       "KEY_TZ_OFFSET_MIN",
       "KEY_LOC_UNIX",
-
       "KEY_HOME_SUN_STATE",
       "KEY_HOME_SUNRISE_MIN",
       "KEY_HOME_SUNSET_MIN",
@@ -63,16 +144,125 @@
       "KEY_WEATHER_WIND_SPD_X10",
       "KEY_WEATHER_WIND_DIR_DEG",
       "KEY_WEATHER_PRECIP_X10",
+      "KEY_WEATHER_PRECIP_IS_PCT",
       "KEY_WEATHER_UV_X10",
       "KEY_WEATHER_PRESSURE_HPA_X10",
       "KEY_USE_INTERNET_FALLBACK",
       "KEY_UI_UPDATE_INTERVAL_SEC",
       "KEY_LANGUAGE",
       "KEY_DISPLAY_MODE",
-      "KEY_TWILIGHT_MODE"
+      "KEY_TWILIGHT_MODE",
+      "KEY_CORNER_TL",
+      "KEY_CORNER_TR",
+      "KEY_CORNER_BL",
+      "KEY_CORNER_BR",
+      "KEY_PLUGIN_SLOT",
+      "KEY_PLUGIN_TEXT"
     ],
     "resources": {
       "media": []
+    },
+    "plugin": {
+      "description": "Sun, moon, tide, and altitude readings computed by Yes Watch for the current location.",
+      "script": "src/plugin/index.js",
+      "sources": [
+        {
+          "category": "astronomy",
+          "items": [
+            "sun",
+            "moon"
+          ],
+          "properties": {
+            "name": [
+              "shortText",
+              "longText"
+            ],
+            "sunrise": [
+              "timestamp",
+              "shortText"
+            ],
+            "sunset": [
+              "timestamp",
+              "shortText"
+            ],
+            "moonrise": [
+              "timestamp",
+              "shortText"
+            ],
+            "moonset": [
+              "timestamp",
+              "shortText"
+            ],
+            "phase": [
+              "numericValue",
+              "shortText"
+            ],
+            "age": [
+              "numericValue",
+              "shortText",
+              "longText"
+            ],
+            "illumination": [
+              "numericValue",
+              "shortText"
+            ]
+          },
+          "supportsMultiple": false,
+          "suggestedRefreshIntervalSec": 60,
+          "callerPermissions": [
+            "Location"
+          ]
+        },
+        {
+          "category": "tide",
+          "items": [
+            "station"
+          ],
+          "properties": {
+            "name": [
+              "shortText",
+              "longText"
+            ],
+            "next": [
+              "shortText",
+              "longText"
+            ],
+            "level": [
+              "numericValue",
+              "shortText"
+            ],
+            "next_is_high": [
+              "boolean",
+              "shortText"
+            ]
+          },
+          "supportsMultiple": false,
+          "suggestedRefreshIntervalSec": 300,
+          "callerPermissions": [
+            "Location"
+          ]
+        },
+        {
+          "category": "geo",
+          "items": [
+            "altitude"
+          ],
+          "properties": {
+            "name": [
+              "shortText"
+            ],
+            "altitude": [
+              "numericValue",
+              "shortText"
+            ]
+          },
+          "supportsMultiple": false,
+          "suggestedRefreshIntervalSec": 300,
+          "callerPermissions": [
+            "Location"
+          ]
+        }
+      ]
     }
   }
 }

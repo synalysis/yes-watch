@@ -74,6 +74,7 @@ void yes_draw_corners(Layer *layer, GContext *ctx,
                       int16_t weather_wind_spd_x10,
                       int16_t weather_wind_dir_deg,
                       int16_t weather_precip_x10,
+                      bool weather_precip_is_pct,
                       int16_t weather_uv_x10,
                       int16_t weather_pressure_hpa_x10,
                       bool have_phase,
@@ -82,6 +83,7 @@ void yes_draw_corners(Layer *layer, GContext *ctx,
                       int display_mode,
                       const GeoLoc *loc,
                       const SunTimes *sun,
-                      const MoonTimes *moon);
+                      const MoonTimes *moon,
+                      const YesCornerState *corners);
 
 

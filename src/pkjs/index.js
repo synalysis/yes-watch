@@ -44,6 +44,7 @@ const KEYS = {
   WEATHER_WIND_SPD_X10: 'KEY_WEATHER_WIND_SPD_X10',
   WEATHER_WIND_DIR_DEG: 'KEY_WEATHER_WIND_DIR_DEG',
   WEATHER_PRECIP_X10: 'KEY_WEATHER_PRECIP_X10',
+  WEATHER_PRECIP_IS_PCT: 'KEY_WEATHER_PRECIP_IS_PCT',
   WEATHER_UV_X10: 'KEY_WEATHER_UV_X10',
   WEATHER_PRESSURE_HPA_X10: 'KEY_WEATHER_PRESSURE_HPA_X10',
 
@@ -51,8 +52,66 @@ const KEYS = {
   UI_UPDATE_INTERVAL_SEC: 'KEY_UI_UPDATE_INTERVAL_SEC',
   LANGUAGE: 'KEY_LANGUAGE',
   DISPLAY_MODE: 'KEY_DISPLAY_MODE',
-  TWILIGHT_MODE: 'KEY_TWILIGHT_MODE'
+  TWILIGHT_MODE: 'KEY_TWILIGHT_MODE',
+
+  CORNER_TL: 'KEY_CORNER_TL',
+  CORNER_TR: 'KEY_CORNER_TR',
+  CORNER_BL: 'KEY_CORNER_BL',
+  CORNER_BR: 'KEY_CORNER_BR',
+  PLUGIN_SLOT: 'KEY_PLUGIN_SLOT',
+  PLUGIN_TEXT: 'KEY_PLUGIN_TEXT'
 };
+
+const YES_UUID = '675b6d76-bf93-4f31-9eda-9e091ca711b5';
+const PLUGIN_STATE_KEY = 'yesWatchPluginState';
+const CORNER_CONFIG_KEY = 'cornerConfig';
+const PLUGIN_SLOT_COUNT = 8;
+
+const READING_IDS = {
+  bt: 1,
+  battery: 2,
+  steps: 3,
+  date: 4,
+  wx_temp: 5,
+  wx_wind: 6,
+  wx_precip: 7,
+  wx_uv: 8,
+  wx_pressure: 9,
+  tide: 10,
+  alt: 11,
+  sun: 12,
+  moon: 13,
+  moon_age: 14
+};
+
+const DEFAULT_CORNER_CONFIG = {
+  tl: ['bt', 'battery', 'steps'],
+  tr: ['date'],
+  bl: ['wx_temp', 'wx_wind', 'wx_precip', 'wx_uv', 'wx_pressure'],
+  br: ['tide', 'alt', 'sun', 'moon', 'moon_age'],
+  extras: []
+};
+
+const KNOWN_READINGS = [
+  { id: 'bt', label: 'Bluetooth' },
+  { id: 'battery', label: 'Watch battery' },
+  { id: 'steps', label: 'Steps' },
+  { id: 'date', label: 'Date' },
+  { id: 'wx_temp', label: 'Temperature' },
+  { id: 'wx_wind', label: 'Wind' },
+  { id: 'wx_precip', label: 'Precipitation' },
+  { id: 'wx_uv', label: 'UV index' },
+  { id: 'wx_pressure', label: 'Pressure' },
+  { id: 'tide', label: 'Tide' },
+  { id: 'alt', label: 'Altitude' },
+  { id: 'sun', label: 'Sun countdown' },
+  { id: 'moon', label: 'Moon countdown' },
+  { id: 'moon_age', label: 'Moon age' },
+  { id: 'phone_battery', label: 'Phone battery', plugin: { category: 'phone', item: 'phone_state', property: 'battery_level' } },
+  { id: 'calendar', label: 'Next calendar event', plugin: { category: 'calendar', item: 'event', property: 'name' } },
+  { id: 'music', label: 'Now playing', plugin: { category: 'music', item: 'track', property: 'title' } },
+  { id: 'notification', label: 'Latest notification', plugin: { category: 'notifications', item: 'notification', property: 'body' } }
+];
 
 function log() {
   try {
@@ -68,6 +127,14 @@ const State = {
   lastLoc: null,      // {latE6, lonE6, tzOffsetMin}
   lastLocSent: null,  // {latE6, lonE6, tzOffsetMin, ymd} persisted
   lastAstroYmd: 0,
+  weatherPlugin: null,
+  weatherPluginSub: null,
+  extraPluginSubs: [],
+  currentExtras: [],
+  pluginTexts: ['', '', '', '', '', '', '', ''],
+  pluginState: {},
+  appNames: {},
+  appListSub: null,
 
   tideStations: null, // [{id, lat, lng}] cached in-memory
   tideStationsFetchedAtMs: 0,
@@ -368,6 +435,15 @@ function maybeSendTides(latE6, lonE6, force) {
       sendQueued(payload);
       State.lastTideSentAtMs = Date.now();
       if (win) State.lastTideSuccessAtMs = Date.now();
+      State.pluginState.tide = win ? {
+        have: true,
+        last: win.lastUnix,
+        next: win.nextUnix,
+        nextIsHigh: !!win.nextIsHigh,
+        level: (levelX10 | 0) / 10,
+        isFt: !!useImperial
+      } : { have: false };
+      savePluginState();
     });
   }).catch((e) => {
     log('[pkjs] tide fetch failed', String(e && e.message ? e.message : e));
@@ -378,13 +454,128 @@ function maybeSendTides(latE6, lonE6, force) {
   });
 }
 
-function maybeSendWeather(latE6, lonE6, force) {
+function conditionCodeToWmo(code) {
+  switch (String(code || '')) {
+    case 'sun': return 0;
+    case 'partly_cloudy': return 2;
+    case 'cloudy': return 3;
+    case 'light_rain': return 61;
+    case 'heavy_rain': return 65;
+    case 'light_snow': return 71;
+    case 'heavy_snow': return 75;
+    case 'rain_and_snow': return 67;
+    default: return 3;
+  }
+}
+
+function numericProp(prop) {
+  return prop && prop.numericValue && typeof prop.numericValue.value === 'number'
+    ? prop.numericValue
+    : null;
+}
+
+function shortTextProp(prop) {
+  return prop && prop.shortText && prop.shortText.text ? String(prop.shortText.text) : '';
+}
+
+function sendWeatherPayload(payload) {
+  sendQueued(payload);
+  State.lastWeatherSuccessAtMs = Date.now();
+  State.lastWeatherSentAtMs = Date.now();
+  savePluginState();
+}
+
+function applyWeatherFromPlugin() {
+  const env = State.weatherPlugin;
+  const loc = env && env.instances && env.instances[0];
+  if (!loc || !loc.properties) return false;
+  const p = loc.properties;
+  const temp = numericProp(p.temperature);
+  if (!temp) return false;
+
+  const unit = String(temp.unit || '');
+  const isF = unit.indexOf('F') >= 0;
+  let tempC = temp.value;
+  if (isF) tempC = (temp.value - 32) * 5 / 9;
+
+  const payload = {};
+  payload[KEYS.WEATHER_TEMP_C10] = Math.round(tempC * 10);
+  payload[KEYS.WEATHER_IS_F] = useImperialUnits(
+    State.lastLoc ? State.lastLoc.latE6 / 1e6 : NaN,
+    State.lastLoc ? State.lastLoc.lonE6 / 1e6 : NaN
+  ) ? 1 : 0;
+  const cond = shortTextProp(p.condition_code) || shortTextProp(p.condition);
+  payload[KEYS.WEATHER_CODE] = conditionCodeToWmo(cond);
+  payload[KEYS.WEATHER_IS_DAY] = 1;
+  if (State.pluginState.sun && typeof State.pluginState.sun.sunriseMin === 'number') {
+    const now = new Date();
+    const nowMin = now.getHours() * 60 + now.getMinutes();
+    const sr = State.pluginState.sun.sunriseMin;
+    const ss = State.pluginState.sun.sunsetMin;
+    payload[KEYS.WEATHER_IS_DAY] = (nowMin >= sr && nowMin < ss) ? 1 : 0;
+  }
+
+  const wind = numericProp(p.wind_speed);
+  if (wind) {
+    let spd = wind.value;
+    const wu = String(wind.unit || '');
+    const wantMph = payload[KEYS.WEATHER_IS_F] === 1;
+    if (wu.indexOf('m/s') >= 0) spd = wantMph ? spd * 2.23694 : spd * 3.6;
+    else if (wu.indexOf('knot') >= 0) spd = wantMph ? spd * 1.15078 : spd * 1.852;
+    else if (wu.indexOf('mph') >= 0 && !wantMph) spd = spd * 1.60934;
+    else if ((wu.indexOf('km') >= 0) && wantMph) spd = spd / 1.60934;
+    payload[KEYS.WEATHER_WIND_SPD_X10] = Math.round(spd * 10);
+  }
+  const windDir = numericProp(p.wind_direction);
+  if (windDir) payload[KEYS.WEATHER_WIND_DIR_DEG] = Math.max(0, Math.min(359, Math.round(windDir.value)));
+
+  const precip = numericProp(p.precipitation);
+  if (precip) {
+    payload[KEYS.WEATHER_PRECIP_X10] = Math.round(precip.value * 10);
+    payload[KEYS.WEATHER_PRECIP_IS_PCT] = 1;
+  }
+  const uv = numericProp(p.uv_index);
+  if (uv) payload[KEYS.WEATHER_UV_X10] = Math.round(uv.value * 10);
+  const pressure = numericProp(p.pressure);
+  if (pressure) payload[KEYS.WEATHER_PRESSURE_HPA_X10] = Math.round(pressure.value * 10);
+
+  sendWeatherPayload(payload);
+  return true;
+}
+
+function subscribeWeatherPlugin() {
+  if (typeof Pebble.subscribeToSource !== 'function') return;
+  if (State.weatherPluginSub) {
+    try { State.weatherPluginSub.unsubscribe(); } catch (e) {}
+    State.weatherPluginSub = null;
+  }
+  try {
+    State.weatherPluginSub = Pebble.subscribeToSource({
+      category: 'weather',
+      item: 'location',
+      properties: [
+        'temperature', 'condition', 'condition_code', 'wind_speed', 'wind_direction',
+        'precipitation', 'uv_index', 'pressure'
+      ],
+      onData: function (envelope) {
+        State.weatherPlugin = envelope;
+        applyWeatherFromPlugin();
+      },
+      onError: function (err) {
+        log('[pkjs] weather plugin', err && err.code, err && err.message);
+      }
+    });
+  } catch (e) {
+    log('[pkjs] weather plugin subscribe failed', String(e));
+  }
+}
+
+function maybeSendWeatherOpenMeteo(latE6, lonE6, force) {
   const nowMs = Date.now();
   const locChanged = !State.lastWeatherLoc ||
     (haversineMeters(State.lastWeatherLoc.latE6 / 1e6, State.lastWeatherLoc.lonE6 / 1e6, latE6 / 1e6, lonE6 / 1e6) > 2000);
   State.lastWeatherLoc = { latE6: latE6, lonE6: lonE6 };
   const effectiveForce = !!force || locChanged;
-  // Throttle: avoid bursts.
   if (!effectiveForce && (nowMs - (State.lastWeatherAttemptAtMs || 0)) < 30 * 1000) return;
 
   const sinceSuccess = nowMs - (State.lastWeatherSuccessAtMs || 0);
@@ -426,17 +617,540 @@ function maybeSendWeather(latE6, lonE6, force) {
     payload[KEYS.WEATHER_CODE] = Math.max(0, Math.min(255, Math.round(code)));
     payload[KEYS.WEATHER_IS_DAY] = isDay;
     payload[KEYS.WEATHER_IS_F] = isF ? 1 : 0;
+    payload[KEYS.WEATHER_PRECIP_IS_PCT] = 0;
     if (windSpd !== null && isFinite(windSpd)) payload[KEYS.WEATHER_WIND_SPD_X10] = Math.round(windSpd * 10);
     if (windDir !== null && isFinite(windDir)) payload[KEYS.WEATHER_WIND_DIR_DEG] = Math.max(0, Math.min(359, Math.round(windDir)));
     if (precip !== null && isFinite(precip)) payload[KEYS.WEATHER_PRECIP_X10] = Math.round(precip * 10);
     if (uv !== null && isFinite(uv)) payload[KEYS.WEATHER_UV_X10] = Math.round(uv * 10);
     if (p !== null && isFinite(p)) payload[KEYS.WEATHER_PRESSURE_HPA_X10] = Math.round(p * 10);
-    sendQueued(payload);
-    State.lastWeatherSuccessAtMs = Date.now();
-    State.lastWeatherSentAtMs = Date.now();
+    sendWeatherPayload(payload);
   }).catch((e) => {
     log('[pkjs] weather fetch failed', String(e && e.message ? e.message : e));
   });
+}
+
+function maybeSendWeather(latE6, lonE6, force) {
+  if (applyWeatherFromPlugin()) return;
+  maybeSendWeatherOpenMeteo(latE6, lonE6, force);
+}
+
+function savePluginState() {
+  try {
+    localStorage.setItem(PLUGIN_STATE_KEY, JSON.stringify(State.pluginState || {}));
+  } catch (e) {}
+}
+
+function cloneDefaultCornerConfig() {
+  return {
+    tl: DEFAULT_CORNER_CONFIG.tl.slice(),
+    tr: DEFAULT_CORNER_CONFIG.tr.slice(),
+    bl: DEFAULT_CORNER_CONFIG.bl.slice(),
+    br: DEFAULT_CORNER_CONFIG.br.slice(),
+    extras: []
+  };
+}
+
+function normalizeCornerList(list, fallback) {
+  if (!Array.isArray(list) || !list.length) return fallback.slice();
+  const out = [];
+  for (let i = 0; i < list.length && out.length < 8; i++) {
+    const id = String(list[i] || '');
+    if (id && out.indexOf(id) < 0) out.push(id);
+  }
+  return out.length ? out : fallback.slice();
+}
+
+function extraStillAllowed(extra) {
+  if (!extra || !extra.id) return false;
+  if (KNOWN_READINGS.some(function (reading) { return reading.id === extra.id; })) return true;
+  return !skipEnumeratedSource({ category: extra.category }, extra.item);
+}
+
+function pruneCornerConfig(config) {
+  const extras = (config.extras || []).filter(extraStillAllowed).slice(0, PLUGIN_SLOT_COUNT);
+  const allowed = {};
+  KNOWN_READINGS.forEach(function (reading) { allowed[reading.id] = true; });
+  extras.forEach(function (extra) { allowed[extra.id] = true; });
+  function pruneList(list, fallback) {
+    const kept = (list || []).filter(function (id) { return allowed[id]; });
+    return kept.length ? kept : fallback.slice();
+  }
+  return {
+    tl: pruneList(config.tl, DEFAULT_CORNER_CONFIG.tl),
+    tr: pruneList(config.tr, DEFAULT_CORNER_CONFIG.tr),
+    bl: pruneList(config.bl, DEFAULT_CORNER_CONFIG.bl),
+    br: pruneList(config.br, DEFAULT_CORNER_CONFIG.br),
+    extras: extras
+  };
+}
+
+function readCornerConfigFromStorage() {
+  try {
+    const raw = localStorage.getItem(CORNER_CONFIG_KEY);
+    if (!raw) return cloneDefaultCornerConfig();
+    const obj = JSON.parse(raw);
+    return pruneCornerConfig({
+      tl: normalizeCornerList(obj.tl, DEFAULT_CORNER_CONFIG.tl),
+      tr: normalizeCornerList(obj.tr, DEFAULT_CORNER_CONFIG.tr),
+      bl: normalizeCornerList(obj.bl, DEFAULT_CORNER_CONFIG.bl),
+      br: normalizeCornerList(obj.br, DEFAULT_CORNER_CONFIG.br),
+      extras: Array.isArray(obj.extras) ? obj.extras.slice(0, PLUGIN_SLOT_COUNT) : []
+    });
+  } catch (e) {
+    return cloneDefaultCornerConfig();
+  }
+}
+
+function extraById(config, id) {
+  const extras = config && config.extras ? config.extras : [];
+  for (let i = 0; i < extras.length; i++) {
+    if (extras[i] && extras[i].id === id) return extras[i];
+  }
+  return null;
+}
+
+function readingToWatchId(config, id, slotMap) {
+  if (READING_IDS[id]) return READING_IDS[id];
+  if (slotMap[id] !== undefined) return 20 + slotMap[id];
+  return 0;
+}
+
+function cornerListToSpec(config, list, slotMap) {
+  const ids = [];
+  for (let i = 0; i < list.length; i++) {
+    const watchId = readingToWatchId(config, list[i], slotMap);
+    if (watchId) ids.push(String(watchId));
+  }
+  return ids.join(',');
+}
+
+function collectExtraReadings(config) {
+  const extras = [];
+  const seen = {};
+  const corners = ['tl', 'tr', 'bl', 'br'];
+  for (let c = 0; c < corners.length; c++) {
+    const list = config[corners[c]] || [];
+    for (let i = 0; i < list.length; i++) {
+      const id = list[i];
+      if (READING_IDS[id] || seen[id]) continue;
+      seen[id] = true;
+      const known = KNOWN_READINGS.filter(function (r) { return r.id === id && r.plugin; })[0];
+      const extra = extraById(config, id);
+      if (known) {
+        extras.push({
+          id: id,
+          category: known.plugin.category,
+          item: known.plugin.item,
+          property: known.plugin.property,
+          index: 0
+        });
+      } else if (extra) {
+        extras.push(extra);
+      }
+    }
+  }
+  return extras.slice(0, PLUGIN_SLOT_COUNT);
+}
+
+function sendPluginSlot(slot, text) {
+  const payload = {};
+  payload[KEYS.PLUGIN_SLOT] = slot;
+  payload[KEYS.PLUGIN_TEXT] = String(text || '').slice(0, 15);
+  sendQueued(payload);
+}
+
+function sendCornerConfig() {
+  const config = readCornerConfigFromStorage();
+  const extras = collectExtraReadings(config);
+  const slotMap = {};
+  for (let i = 0; i < extras.length; i++) slotMap[extras[i].id] = i;
+
+  const payload = {};
+  payload[KEYS.CORNER_TL] = cornerListToSpec(config, config.tl, slotMap) || '1,2,3';
+  payload[KEYS.CORNER_TR] = cornerListToSpec(config, config.tr, slotMap) || '4';
+  payload[KEYS.CORNER_BL] = cornerListToSpec(config, config.bl, slotMap) || '5,6,7,8,9';
+  payload[KEYS.CORNER_BR] = cornerListToSpec(config, config.br, slotMap) || '10,11,12,13,14';
+  sendQueued(payload);
+
+  for (let i = 0; i < PLUGIN_SLOT_COUNT; i++) {
+    sendPluginSlot(i, i < extras.length ? (State.pluginTexts[i] || '') : '');
+  }
+  if (extras.some(function (extra) { return extra.item === 'app_setting'; })) {
+    ensureAppListSubscription();
+  }
+  subscribeExtraPlugins(extras);
+}
+
+const KNOWN_APP_NAMES = {
+  '36d8c6ed-4c83-4fa1-a9e2-8f12dc941f8c': 'Health',
+  '79c76b48-6111-4e80-8deb-3119eebef33e': 'Timeline',
+  '2220d805-cf9a-4e12-92b9-5ca778aff6bb': 'Quiet Time'
+};
+
+function propertyRawText(prop) {
+  if (!prop) return '';
+  if (prop.shortText && prop.shortText.text) return String(prop.shortText.text);
+  if (prop.longText && prop.longText.text) return String(prop.longText.text);
+  if (prop.numericValue && typeof prop.numericValue.value === 'number') {
+    return String(prop.numericValue.value) + (prop.numericValue.unit || '');
+  }
+  if (prop.boolean && typeof prop.boolean.value === 'boolean') {
+    return prop.boolean.value ? 'On' : 'Off';
+  }
+  return '';
+}
+
+function propertyShortText(prop) {
+  return propertyRawText(prop).slice(0, 15);
+}
+
+function looksLikeUuid(text) {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(text || ''));
+}
+
+function appNamesFromInstances(instances) {
+  const names = {};
+  (instances || []).forEach(function (inst) {
+    const id = String(inst && inst.instanceId || '').toLowerCase();
+    const name = inst && inst.properties ? propertyRawText(inst.properties.name) : '';
+    if (id && name) names[id] = name;
+  });
+  return names;
+}
+
+function rememberAppNames(instances) {
+  const names = appNamesFromInstances(instances);
+  Object.keys(names).forEach(function (id) { State.appNames[id] = names[id]; });
+}
+
+function resolvedAppName(uuid, appNames) {
+  const id = String(uuid || '').toLowerCase();
+  if (!id) return '';
+  return (appNames && appNames[id]) || State.appNames[id] || KNOWN_APP_NAMES[id] || '';
+}
+
+function appSettingDisplayText(prop, appNames) {
+  if (!prop) return '';
+  const short = prop.shortText && prop.shortText.text ? String(prop.shortText.text) : '';
+  if (short && !looksLikeUuid(short)) return short;
+  const raw = propertyRawText(prop);
+  if (!raw) return '';
+  if (looksLikeUuid(raw)) return resolvedAppName(raw, appNames);
+  return raw;
+}
+
+function readingDisplayText(reading, inst, appNames) {
+  const prop = inst && inst.properties ? inst.properties[reading.property] : null;
+  if (reading.category === 'watch' && reading.item === 'app_setting' && reading.property === 'value') {
+    return appSettingDisplayText(prop, appNames);
+  }
+  return propertyRawText(prop);
+}
+
+function findReadingInstance(reading, instances) {
+  instances = instances || [];
+  if (reading.instanceId) {
+    for (let i = 0; i < instances.length; i++) {
+      if (instances[i] && instances[i].instanceId === reading.instanceId) return instances[i];
+    }
+  }
+  return instances[reading.index || 0] || instances[0] || null;
+}
+
+function prettyPluginToken(token) {
+  return String(token || '').replace(/_/g, ' ');
+}
+
+function pluginDisplayName(plugin, source) {
+  return (plugin && (plugin.name || plugin.displayName)) || (source && source.category) || 'Plugin';
+}
+
+function shapesAreDisplayable(shapes) {
+  shapes = shapes || [];
+  return shapes.indexOf('shortText') >= 0 ||
+    shapes.indexOf('longText') >= 0 ||
+    shapes.indexOf('numericValue') >= 0 ||
+    shapes.indexOf('boolean') >= 0;
+}
+
+function pluginReadingId(pluginUuid, category, item, property, instanceId) {
+  let id = 'plugin:' + pluginUuid + ':' + category + ':' + item + ':' + property;
+  if (instanceId) id += ':' + instanceId;
+  return id;
+}
+
+function skipEnumeratedSource(source, item) {
+  if (!source) return true;
+  const category = source.category;
+  // Built-in sources that only repeat a curated reading, or that report a setting
+  // rather than something worth showing in a corner.
+  if (category === 'watch' || category === 'preferences' || category === 'weather') return true;
+  if (category === 'notifications' && item === 'notification') return true;
+  if (category === 'calendar' && item === 'event') return true;
+  if (category === 'phone' && item === 'phone_state') return true;
+  if (category === 'music' && item === 'track') return true;
+  return false;
+}
+
+function listPluginSources() {
+  const sources = [];
+  if (typeof Pebble.enumeratePlugins !== 'function') return sources;
+  try {
+    const plugins = Pebble.enumeratePlugins() || [];
+    for (let p = 0; p < plugins.length; p++) {
+      const plugin = plugins[p] || {};
+      if (plugin.uuid === YES_UUID) continue;
+      const pluginSources = plugin.sources || [];
+      for (let s = 0; s < pluginSources.length; s++) {
+        const source = pluginSources[s] || {};
+        const items = source.items || [];
+        const properties = source.properties || {};
+        for (let i = 0; i < items.length; i++) {
+          if (skipEnumeratedSource(source, items[i])) continue;
+          sources.push({
+            plugin: plugin,
+            source: source,
+            item: items[i],
+            properties: properties
+          });
+        }
+      }
+    }
+  } catch (e) {
+    log('[pkjs] enumeratePlugins failed', String(e));
+  }
+  return sources;
+}
+
+function catalogReadingsFromSource(entry) {
+  const out = [];
+  const plugin = entry.plugin || {};
+  const source = entry.source || {};
+  const properties = entry.properties || {};
+  Object.keys(properties).forEach(function (property) {
+    if (!shapesAreDisplayable(properties[property])) return;
+    out.push({
+      id: pluginReadingId(plugin.uuid, source.category, entry.item, property),
+      label: pluginDisplayName(plugin, source) + ' · ' + prettyPluginToken(entry.item) + ' · ' + prettyPluginToken(property),
+      category: source.category,
+      item: entry.item,
+      property: property,
+      plugin: plugin.uuid,
+      index: 0
+    });
+  });
+  return out;
+}
+
+function instanceDisplayName(inst, index) {
+  const named = inst && inst.properties ? propertyRawText(inst.properties.name) : '';
+  if (named) return named;
+  if (inst && inst.instanceId) return String(inst.instanceId);
+  return '#' + (index + 1);
+}
+
+function readingsFromInstances(entry, instances) {
+  if (!instances || !instances.length) return catalogReadingsFromSource(entry);
+
+  const plugin = entry.plugin || {};
+  const source = entry.source || {};
+  const properties = entry.properties || {};
+  const displayProps = Object.keys(properties).filter(function (property) {
+    return shapesAreDisplayable(properties[property]);
+  });
+  const valueProps = displayProps.filter(function (property) { return property !== 'name'; });
+  const props = valueProps.length ? valueProps : displayProps;
+  const pluginName = pluginDisplayName(plugin, source);
+  const multi = instances.length > 1;
+  const out = [];
+  for (let i = 0; i < instances.length; i++) {
+    const inst = instances[i] || {};
+    const name = instanceDisplayName(inst, i);
+    const present = props.filter(function (property) {
+      return !!propertyRawText(inst.properties && inst.properties[property]);
+    });
+    for (let p = 0; p < present.length; p++) {
+      const property = present[p];
+      const label = multi
+        ? pluginName + ' · ' + name + (present.length > 1 ? ' · ' + prettyPluginToken(property) : '')
+        : pluginName + ' · ' + prettyPluginToken(entry.item) + ' · ' + prettyPluginToken(property);
+      out.push({
+        id: pluginReadingId(plugin.uuid, source.category, entry.item, property, multi ? (inst.instanceId || String(i)) : ''),
+        label: label,
+        category: source.category,
+        item: entry.item,
+        property: property,
+        plugin: plugin.uuid,
+        instanceId: inst.instanceId || String(i),
+        index: i
+      });
+    }
+  }
+  return out;
+}
+
+function filterDisplayableReadings(readings, instancesByKey, appNames) {
+  const out = [];
+  for (let i = 0; i < readings.length; i++) {
+    const reading = readings[i];
+    const key = reading.category + '/' + reading.item;
+    const instances = instancesByKey[key];
+    if (!instances) {
+      out.push(reading);
+      continue;
+    }
+    const inst = findReadingInstance(reading, instances);
+    if (readingDisplayText(reading, inst, appNames)) out.push(reading);
+  }
+  return out;
+}
+
+function subscribeExtraPlugins(extras) {
+  State.currentExtras = extras || [];
+  if (typeof Pebble.subscribeToSource !== 'function') return;
+  for (let i = 0; i < State.extraPluginSubs.length; i++) {
+    try { State.extraPluginSubs[i].unsubscribe(); } catch (e) {}
+  }
+  State.extraPluginSubs = [];
+  extras.forEach(function (extra, slot) {
+    try {
+      const sub = Pebble.subscribeToSource({
+        category: extra.category,
+        item: extra.item,
+        plugin: extra.plugin,
+        properties: extra.property ? [extra.property] : undefined,
+        onData: function (envelope) {
+          const instances = envelope && envelope.instances ? envelope.instances : [];
+          let inst = null;
+          if (extra.instanceId) {
+            for (let i = 0; i < instances.length; i++) {
+              if (instances[i] && instances[i].instanceId === extra.instanceId) {
+                inst = instances[i];
+                break;
+              }
+            }
+          }
+          if (!inst) inst = instances[extra.index || 0] || instances[0] || null;
+          const text = readingDisplayText(extra, inst, State.appNames);
+          State.pluginTexts[slot] = text;
+          sendPluginSlot(slot, text);
+        },
+        onError: function (err) {
+          log('[pkjs] extra plugin', extra.category, extra.item, err && err.code);
+        }
+      });
+      State.extraPluginSubs.push(sub);
+    } catch (e) {
+      log('[pkjs] extra plugin subscribe failed', String(e));
+    }
+  });
+}
+
+function availablePluginReadings() {
+  const sources = listPluginSources();
+  const out = [];
+  for (let i = 0; i < sources.length; i++) {
+    const chunk = catalogReadingsFromSource(sources[i]);
+    for (let j = 0; j < chunk.length; j++) out.push(chunk[j]);
+  }
+  return out;
+}
+
+function readPluginSourceOnce(entry, timeoutMs, done) {
+  let finished = false;
+  let sub = null;
+  const finish = function (instances) {
+    if (finished) return;
+    finished = true;
+    try { if (sub) sub.unsubscribe(); } catch (e) {}
+    done(instances);
+  };
+  if (typeof Pebble.subscribeToSource !== 'function') {
+    finish(null);
+    return;
+  }
+  try {
+    sub = Pebble.subscribeToSource({
+      category: entry.source.category,
+      item: entry.item,
+      plugin: entry.plugin && entry.plugin.uuid,
+      onData: function (envelope) {
+        finish(envelope && envelope.instances ? envelope.instances : []);
+      },
+      onError: function () {
+        finish(null);
+      }
+    });
+  } catch (e) {
+    finish(null);
+    return;
+  }
+  setTimeout(function () { finish(null); }, timeoutMs);
+}
+
+function ensureAppListSubscription() {
+  if (State.appListSub || typeof Pebble.subscribeToSource !== 'function') return;
+  try {
+    State.appListSub = Pebble.subscribeToSource({
+      category: 'watch',
+      item: 'app',
+      onData: function (envelope) {
+        rememberAppNames(envelope && envelope.instances ? envelope.instances : []);
+        if (State.currentExtras && State.currentExtras.length) {
+          subscribeExtraPlugins(State.currentExtras);
+        }
+      },
+      onError: function (err) {
+        log('[pkjs] watch app list', err && err.code);
+      }
+    });
+  } catch (e) {
+    log('[pkjs] watch app list subscribe failed', String(e));
+  }
+}
+
+function collectAvailablePluginReadings(done) {
+  const sources = listPluginSources();
+  if (!sources.length || typeof Pebble.subscribeToSource !== 'function') {
+    done(availablePluginReadings());
+    return;
+  }
+  const results = [];
+  const instancesByKey = {};
+  let remaining = sources.length + 1;
+  let finished = false;
+  const finish = function () {
+    if (finished) return;
+    finished = true;
+    const out = [];
+    for (let i = 0; i < sources.length; i++) {
+      const chunk = results[i] && results[i].length ? results[i] : catalogReadingsFromSource(sources[i]);
+      for (let j = 0; j < chunk.length; j++) out.push(chunk[j]);
+    }
+    done(filterDisplayableReadings(out, instancesByKey, State.appNames));
+  };
+  sources.forEach(function (entry, idx) {
+    readPluginSourceOnce(entry, 1800, function (instances) {
+      if (instances) {
+        instancesByKey[entry.source.category + '/' + entry.item] = instances;
+        results[idx] = readingsFromInstances(entry, instances);
+      } else {
+        results[idx] = null;
+      }
+      remaining--;
+      if (remaining <= 0) finish();
+    });
+  });
+  readPluginSourceOnce({
+    plugin: { uuid: '00000000-0000-0000-0001-000000000007' },
+    source: { category: 'watch' },
+    item: 'app'
+  }, 1800, function (instances) {
+    if (instances) rememberAppNames(instances);
+    remaining--;
+    if (remaining <= 0) finish();
+  });
+  setTimeout(finish, 2200);
 }
 
 // --- "Geo-fence" / update thresholding ---
@@ -651,6 +1365,12 @@ function maybeSendAltitude(position, latDeg, lonDeg) {
   payload[KEYS.ALT_IS_FT] = useImperialUnits(latDeg, lonDeg) ? 1 : 0;
   if (valid) payload[KEYS.ALT_M] = Math.round(alt);
   sendQueued(payload);
+  State.pluginState.alt = {
+    valid: valid,
+    m: valid ? Math.round(alt) : 0,
+    isFt: useImperialUnits(latDeg, lonDeg)
+  };
+  savePluginState();
 }
 
 function expectedShiftMinutes(lat1, lon1, lat2, lon2) {
@@ -1372,6 +2092,21 @@ function sendAstroForCurrentLocation(latE6, lonE6, tzOffsetMin) {
     payload[KEYS.MOON_PHASE_E6] = Math.max(0, Math.min(1000000, Math.round(phase * 1e6)));
     payload[KEYS.USE_INTERNET_FALLBACK] = useInternet ? 1 : 0;
     sendQueued(payload);
+    State.pluginState.latE6 = latE6;
+    State.pluginState.lonE6 = lonE6;
+    State.pluginState.tzOffsetMin = tzOffsetMin;
+    State.pluginState.sun = {
+      state: sun.state,
+      sunriseMin: sun.sunriseMin,
+      sunsetMin: sun.sunsetMin
+    };
+    State.pluginState.moon = {
+      state: moon.state,
+      moonriseMin: moon.moonriseMin,
+      moonsetMin: moon.moonsetMin,
+      phase: phase
+    };
+    savePluginState();
   };
 
   if (useInternet) {
@@ -1527,7 +2262,15 @@ const CONFIG_I18N = {
     twilightNone: 'None',
     twilightLined: 'Lined',
     twilightFull: 'Full',
-    twilightModeHint: 'Dashed spokes or filled wedges around sunrise and sunset for blue and golden hour.'
+    twilightModeHint: 'Dashed spokes or filled wedges around sunrise and sunset for blue and golden hour.',
+    corners: 'Corner readings',
+    cornersHint: 'Pick one or more readings per corner. They cycle at the corner update frequency.',
+    cornerTL: 'Top left',
+    cornerTR: 'Top right',
+    cornerBL: 'Bottom left',
+    cornerBR: 'Bottom right',
+    addPlugin: 'Add plugin reading',
+    add: 'Add'
   },
   de: {
     title: 'YES Watchface Einstellungen',
@@ -1672,7 +2415,11 @@ const CONFIG_I18N = {
 };
 
 function configStrings() {
-  return CONFIG_I18N[currentLanguageCode()] || CONFIG_I18N.en;
+  const lang = CONFIG_I18N[currentLanguageCode()] || {};
+  const merged = {};
+  Object.keys(CONFIG_I18N.en).forEach(function (key) { merged[key] = CONFIG_I18N.en[key]; });
+  Object.keys(lang).forEach(function (key) { merged[key] = lang[key]; });
+  return merged;
 }
 
 function getUiModelFromStorage() {
@@ -1684,8 +2431,13 @@ function getUiModelFromStorage() {
   const displayMode = readDisplayModeFromStorage();
   const twilightMode = readTwilightModeFromStorage();
   const locationDisplay = getLocationDisplayForConfig();
+  const cornerConfig = readCornerConfigFromStorage();
+  const availablePluginReadingsList = availablePluginReadings();
 
-  return { useInternet, unitsMode, uiUpdateIntervalSec, language, displayMode, twilightMode, locationDisplay };
+  return {
+    useInternet, unitsMode, uiUpdateIntervalSec, language, displayMode, twilightMode, locationDisplay,
+    cornerConfig, availablePluginReadings: availablePluginReadingsList
+  };
 }
 
 function configLanguageOptionsHtml() {
@@ -1695,13 +2447,50 @@ function configLanguageOptionsHtml() {
   }).join('\n      ');
 }
 
-function configHtml(useInternet, unitsMode, uiUpdateIntervalSec, language, displayMode, twilightMode, locationDisplay) {
+function cornerCheckboxHtml(corner, selected, extras, pluginReadings) {
+  const selectedMap = {};
+  (selected || []).forEach(function (id) { selectedMap[id] = true; });
+  const rows = [];
+  KNOWN_READINGS.forEach(function (reading) {
+    const checked = selectedMap[reading.id] ? ' checked' : '';
+    rows.push(
+      '<label class="check"><input type="checkbox" data-corner="' + corner + '" value="' +
+      escapeHtmlForConfig(reading.id) + '"' + checked + '> ' + escapeHtmlForConfig(reading.label) + '</label>'
+    );
+  });
+  (extras || []).forEach(function (extra) {
+    if (!extra || !extra.id || !extraStillAllowed(extra)) return;
+    const stillListed = (pluginReadings || []).some(function (reading) { return reading && reading.id === extra.id; });
+    if (!stillListed && !KNOWN_READINGS.some(function (reading) { return reading.id === extra.id; })) return;
+    const checked = selectedMap[extra.id] ? ' checked' : '';
+    rows.push(
+      '<label class="check"><input type="checkbox" data-corner="' + corner + '" value="' +
+      escapeHtmlForConfig(extra.id) + '"' + checked + '> ' + escapeHtmlForConfig(extra.label || extra.id) + '</label>'
+    );
+  });
+  (pluginReadings || []).forEach(function (reading) {
+    if (!reading || !reading.id || selectedMap[reading.id] === undefined && false) return;
+    const already = (extras || []).some(function (extra) { return extra && extra.id === reading.id; });
+    if (already) return;
+    const checked = selectedMap[reading.id] ? ' checked' : '';
+    rows.push(
+      '<label class="check"><input type="checkbox" data-corner="' + corner + '" value="' +
+      escapeHtmlForConfig(reading.id) + '"' + checked + '> ' + escapeHtmlForConfig(reading.label || reading.id) + '</label>'
+    );
+  });
+  return rows.join('\n');
+}
+
+function configHtml(useInternet, unitsMode, uiUpdateIntervalSec, language, displayMode, twilightMode, locationDisplay, cornerConfig, pluginReadings) {
   // Inline config page.
   // IMPORTANT: localStorage is disabled for `data:` URLs in many browsers, so do NOT access it here.
   // We inject initial values from pkjs instead and return the user's changes via return_to/pebblejs://close.
   const L = configStrings();
   const languageCode = normalizeLanguageCode(language);
   const locationText = escapeHtmlForConfig(locationDisplay || L.locationUnknown);
+  const corners = cornerConfig || cloneDefaultCornerConfig();
+  const extras = corners.extras || [];
+  const plugins = pluginReadings || [];
   return `
 <!doctype html>
 <html>
@@ -1717,6 +2506,8 @@ function configHtml(useInternet, unitsMode, uiUpdateIntervalSec, language, displ
     button { width: 100%; padding: 12px; font-size: 16px; margin-top: 10px; }
     .hint { font-size: 12px; color: #555; }
     .location-value { font-size: 15px; line-height: 1.35; }
+    .check { display: block; font-weight: 400; margin: 4px 0; }
+    .corner-box { border: 1px solid #ddd; border-radius: 8px; padding: 8px 10px; margin-top: 8px; }
   </style>
 </head>
 <body>
@@ -1770,6 +2561,14 @@ function configHtml(useInternet, unitsMode, uiUpdateIntervalSec, language, displ
     </select>
     <div class="hint">${L.twilightModeHint}</div>
   </div>
+  <div class="row">
+    <label>${L.corners}</label>
+    <div class="hint">${L.cornersHint}</div>
+    <div class="corner-box"><strong>${L.cornerTL}</strong>${cornerCheckboxHtml('tl', corners.tl, extras, plugins)}</div>
+    <div class="corner-box"><strong>${L.cornerTR}</strong>${cornerCheckboxHtml('tr', corners.tr, extras, plugins)}</div>
+    <div class="corner-box"><strong>${L.cornerBL}</strong>${cornerCheckboxHtml('bl', corners.bl, extras, plugins)}</div>
+    <div class="corner-box"><strong>${L.cornerBR}</strong>${cornerCheckboxHtml('br', corners.br, extras, plugins)}</div>
+  </div>
   <button id="save">${L.save}</button>
 
   <script>
@@ -1779,6 +2578,8 @@ function configHtml(useInternet, unitsMode, uiUpdateIntervalSec, language, displ
     const INITIAL_LANGUAGE = ${JSON.stringify(languageCode)};
     const INITIAL_DISPLAY_MODE = ${JSON.stringify(normalizeDisplayMode(displayMode))};
     const INITIAL_TWILIGHT_MODE = ${JSON.stringify(normalizeTwilightMode(twilightMode))};
+    const INITIAL_CORNERS = ${JSON.stringify(corners)};
+    const PLUGIN_READINGS = ${JSON.stringify(plugins)};
 
     function closeWith(payload) {
       const encoded = encodeURIComponent(JSON.stringify(payload));
@@ -1814,13 +2615,38 @@ function configHtml(useInternet, unitsMode, uiUpdateIntervalSec, language, displ
       const language = document.getElementById('language').value;
       const displayMode = parseInt(document.getElementById('displayMode').value, 10);
       const twilightMode = parseInt(document.getElementById('twilightMode').value, 10);
+      function selected(corner) {
+        return Array.prototype.map.call(
+          document.querySelectorAll('input[data-corner="' + corner + '"]:checked'),
+          function (el) { return el.value; }
+        );
+      }
+      const extras = [];
+      const seen = {};
+      ['tl', 'tr', 'bl', 'br'].forEach(function (corner) {
+        selected(corner).forEach(function (id) {
+          if (seen[id]) return;
+          seen[id] = true;
+          const plugin = PLUGIN_READINGS.filter(function (r) { return r.id === id; })[0];
+          if (plugin) extras.push(plugin);
+          const prev = (INITIAL_CORNERS.extras || []).filter(function (r) { return r.id === id; })[0];
+          if (prev && extras.indexOf(prev) < 0) extras.push(prev);
+        });
+      });
       closeWith({
         useInternet: !!useInternet,
         unitsMode: unitsMode,
         uiUpdateIntervalSec: uiUpdateIntervalSec,
         language: language,
         displayMode: displayMode,
-        twilightMode: twilightMode
+        twilightMode: twilightMode,
+        cornerConfig: {
+          tl: selected('tl'),
+          tr: selected('tr'),
+          bl: selected('bl'),
+          br: selected('br'),
+          extras: extras
+        }
       });
     }
 
@@ -1850,6 +2676,8 @@ Pebble.addEventListener('ready', () => {
   sendUiUpdateInterval();
   sendDisplayMode();
   sendTwilightMode();
+  sendCornerConfig();
+  subscribeWeatherPlugin();
   setInterval(maybeRefreshLocation, 10 * 60 * 1000);
 
   // Lightweight local-day check; uses cached location (no GPS) for midnight astro push.
@@ -1877,12 +2705,17 @@ Pebble.addEventListener('showConfiguration', () => {
   const loc = currentLocationRecord();
   if (loc) maybeUpdateLocationLabel(loc.latE6, loc.lonE6);
   requestLocation(false);
-  const ui = getUiModelFromStorage();
   sendLanguage();
-  const url = 'data:text/html;charset=utf-8,' + encodeURIComponent(
-    configHtml(ui.useInternet, ui.unitsMode, ui.uiUpdateIntervalSec, ui.language, ui.displayMode, ui.twilightMode, ui.locationDisplay)
-  );
-  Pebble.openURL(url);
+  collectAvailablePluginReadings(function (pluginReadings) {
+    const ui = getUiModelFromStorage();
+    const url = 'data:text/html;charset=utf-8,' + encodeURIComponent(
+      configHtml(
+        ui.useInternet, ui.unitsMode, ui.uiUpdateIntervalSec, ui.language, ui.displayMode, ui.twilightMode,
+        ui.locationDisplay, ui.cornerConfig, pluginReadings
+      )
+    );
+    Pebble.openURL(url);
+  });
 });
 
 Pebble.addEventListener('webviewclosed', (e) => {
@@ -1931,6 +2764,10 @@ Pebble.addEventListener('webviewclosed', (e) => {
       if (prevTw !== nextTw) {
         sendTwilightMode();
       }
+    }
+    if (payload && payload.cornerConfig) {
+      localStorage.setItem(CORNER_CONFIG_KEY, JSON.stringify(payload.cornerConfig));
+      sendCornerConfig();
     }
   } catch (err) {
     // ignore invalid responses

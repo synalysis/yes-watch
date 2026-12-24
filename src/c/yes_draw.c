@@ -1,6 +1,7 @@
 #include "yes_draw.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "yes_astro.h"
@@ -856,6 +857,7 @@ typedef struct {
   int16_t weather_wind_spd_x10;
   int16_t weather_wind_dir_deg;
   int16_t weather_precip_x10;
+  bool weather_precip_is_pct;
   int16_t weather_uv_x10;
   int16_t weather_pressure_hpa_x10;
 
@@ -871,37 +873,10 @@ typedef struct {
 
   int min_dim;
   int ui_update_interval_sec;
+  int display_mode;
+  int corner_id; // 0 TL, 1 TR, 2 BL, 3 BR
+  const YesCornerState *corners;
 } CornerCtx;
-
-typedef bool (*CornerAvailFn)(const CornerCtx *c);
-typedef void (*CornerDrawFn)(const CornerCtx *c);
-
-// Generic "slot" helper: if any exclusive comp is available, show the first such comp.
-// Otherwise, cycle through all available comps on the configured update cadence.
-typedef struct {
-  CornerAvailFn avail;
-  CornerDrawFn draw;
-  bool exclusive;
-} SlotComp;
-
-static int slot_pick_index(const SlotComp *comps, int count, const CornerCtx *c, time_t now) {
-  // Exclusive-first
-  for (int i = 0; i < count; i++) {
-    if (comps[i].exclusive && (!comps[i].avail || comps[i].avail(c))) return i;
-  }
-  // Cycle among available
-  int idxs[12];
-  int n = 0;
-  for (int i = 0; i < count && n < (int)(sizeof(idxs) / sizeof(idxs[0])); i++) {
-    if (!comps[i].avail || comps[i].avail(c)) idxs[n++] = i;
-  }
-  if (n <= 0) return -1;
-  const int cycle_sec = (c->ui_update_interval_sec == 10 || c->ui_update_interval_sec == 30 || c->ui_update_interval_sec == 60)
-    ? c->ui_update_interval_sec
-    : 5;
-  const int k = (int)((now / cycle_sec) % (time_t)n);
-  return idxs[k];
-}
 
 static void draw_top_right_date(const CornerCtx *c, bool date_only) {
   const int16_t pad = c->corner_pad;
@@ -1049,7 +1024,7 @@ static void br_draw_alt(const CornerCtx *c) {
     disp = (int32_t)((v * 3281 + 500) / 1000);
     unit = "ft";
   }
-  char abuf[16];
+  static char abuf[16];
   snprintf(abuf, sizeof(abuf), "%s%ld%s", (neg ? "-" : ""), (long)disp, unit);
 
   const int16_t text_x = (int16_t)(icon_x0 + icon_w + gap);
@@ -1130,7 +1105,7 @@ static void br_draw_sun_cd(const CornerCtx *c) {
   const int dmin = minutes_until_circular(now_min, is_day ? ss : sr);
   const int hh = dmin / 60;
   const int mm = dmin % 60;
-  char time_buf[16];
+  static char time_buf[16];
   snprintf(time_buf, sizeof(time_buf), "%s %d:%02d", yes_i18n_text(YES_TEXT_IN), hh, mm);
   br_draw_corner_countdown(c, lab, time_buf);
 }
@@ -1156,7 +1131,7 @@ static void br_draw_moon_cd(const CornerCtx *c) {
   const int dmin = next_is_mr ? d_mr : d_ms;
   const int hh = dmin / 60;
   const int mm = dmin % 60;
-  char time_buf[16];
+  static char time_buf[16];
   snprintf(time_buf, sizeof(time_buf), "%s %d:%02d", yes_i18n_text(YES_TEXT_IN), hh, mm);
   br_draw_corner_countdown(c, next_is_mr ? "MR" : "MS", time_buf);
 }
@@ -1175,7 +1150,7 @@ static void br_draw_moon_age(const CornerCtx *c) {
   const int32_t days_x10 = (days_x10000 + 500) / 1000;
   const int d = (int)(days_x10 / 10);
   const int frac = (int)(days_x10 % 10);
-  char buf[24];
+  static char buf[24];
   snprintf(buf, sizeof(buf), "%s %d.%dd", yes_i18n_text(YES_TEXT_AGE), d, frac);
 
   const GSize tsz = graphics_text_layout_get_content_size(
@@ -1390,7 +1365,11 @@ static void wx_draw_precip(const CornerCtx *c) {
   const int pr_int = pr_abs / 10;
   const int pr_frac = pr_abs % 10;
   char buf[16];
-  snprintf(buf, sizeof(buf), "%s%d.%d%s", (pr_x10 < 0 ? "-" : ""), pr_int, pr_frac, c->weather_is_f ? "in" : "mm");
+  if (c->weather_precip_is_pct) {
+    snprintf(buf, sizeof(buf), "%d%%", pr_int);
+  } else {
+    snprintf(buf, sizeof(buf), "%s%d.%d%s", (pr_x10 < 0 ? "-" : ""), pr_int, pr_frac, c->weather_is_f ? "in" : "mm");
+  }
   wx_draw_common(c, buf, f);
 }
 
@@ -1943,6 +1922,240 @@ void yes_draw_face(Layer *layer, GContext *ctx,
 }
 
 #ifndef PBL_ROUND
+static int parse_corner_spec(const char *spec, uint8_t *out, int max) {
+  int n = 0;
+  if (!spec || !spec[0]) return 0;
+  const char *p = spec;
+  while (*p && n < max) {
+    while (*p == ',' || *p == ' ') p++;
+    if (!*p) break;
+    int v = 0;
+    bool any = false;
+    while (*p >= '0' && *p <= '9') {
+      v = v * 10 + (*p - '0');
+      any = true;
+      p++;
+    }
+    if (any && v > 0 && v < 256) out[n++] = (uint8_t)v;
+    while (*p && *p != ',') p++;
+  }
+  return n;
+}
+
+static const char *corner_spec_or_default(const char *spec, const char *fallback) {
+  return (spec && spec[0]) ? spec : fallback;
+}
+
+static bool plugin_slot_available(const CornerCtx *c, int slot) {
+  if (!c->corners || slot < 0 || slot >= YES_PLUGIN_SLOT_COUNT) return false;
+  return c->corners->plugin_text[slot][0] != '\0';
+}
+
+static bool reading_available(const CornerCtx *c, uint8_t id) {
+  switch (id) {
+    case YES_READ_BT: return tl_avail_bt(c);
+    case YES_READ_BATTERY: return tl_avail_batt(c);
+    case YES_READ_STEPS: return tl_avail_steps(c);
+    case YES_READ_DATE: return true;
+    case YES_READ_WX_TEMP: return wx_avail_temp(c);
+    case YES_READ_WX_WIND: return wx_avail_wind(c);
+    case YES_READ_WX_PRECIP: return wx_avail_precip(c);
+    case YES_READ_WX_UV: return wx_avail_uv(c);
+    case YES_READ_WX_PRESSURE: return wx_avail_p(c);
+    case YES_READ_TIDE: return br_avail_tide(c);
+    case YES_READ_ALT: return br_avail_alt(c);
+    case YES_READ_SUN: return br_avail_sun(c);
+    case YES_READ_MOON: return br_avail_moon(c);
+    case YES_READ_MOON_AGE: return br_avail_age(c);
+    default:
+      if (id >= YES_READ_PLUGIN0 && id < YES_READ_PLUGIN0 + YES_PLUGIN_SLOT_COUNT) {
+        return plugin_slot_available(c, id - YES_READ_PLUGIN0);
+      }
+      return false;
+  }
+}
+
+static bool reading_exclusive(const CornerCtx *c, uint8_t id) {
+  if (id == YES_READ_BT && tl_avail_bt(c)) return true;
+  if (id == YES_READ_TIDE && br_avail_tide(c)) return true;
+  return false;
+}
+
+static bool corner_is_right(const CornerCtx *c) {
+  return c->corner_id == 1 || c->corner_id == 3;
+}
+
+static bool corner_is_top(const CornerCtx *c) {
+  return c->corner_id == 0 || c->corner_id == 1;
+}
+
+static void draw_generic_corner_text(const CornerCtx *c, const char *text) {
+  if (!text || !text[0]) return;
+  const int16_t pad = c->corner_pad;
+  const int16_t h = (c->min_dim >= 200) ? scale_px(24, c->face_r) : scale_px(20, c->face_r);
+  const GFont f = (c->min_dim >= 200) ? fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD)
+                                      : fonts_get_system_font(FONT_KEY_GOTHIC_14_BOLD);
+  const int16_t w = (int16_t)(c->bounds.size.w / 2 - pad);
+  const int16_t x = corner_is_right(c) ? (int16_t)(c->bounds.size.w - pad - w) : pad;
+  int16_t y = pad;
+  if (!corner_is_top(c)) {
+    const GSize tsz = graphics_text_layout_get_content_size(
+      text, f, GRect(0, 0, w, h),
+      GTextOverflowModeTrailingEllipsis,
+      corner_is_right(c) ? GTextAlignmentRight : GTextAlignmentLeft
+    );
+    const int16_t th = tsz.h > 0 ? (int16_t)tsz.h : h;
+    y = (int16_t)(c->bounds.size.h - pad - th);
+  }
+  graphics_context_set_text_color(c->ctx, c->color_txt);
+  graphics_draw_text(c->ctx, text, f,
+                     GRect(x, y, w, h),
+                     GTextOverflowModeTrailingEllipsis,
+                     corner_is_right(c) ? GTextAlignmentRight : GTextAlignmentLeft,
+                     NULL);
+}
+
+static void format_generic_reading(const CornerCtx *c, uint8_t id, char *buf, size_t n) {
+  buf[0] = '\0';
+  switch (id) {
+    case YES_READ_BT:
+      snprintf(buf, n, "BT");
+      break;
+    case YES_READ_BATTERY:
+      snprintf(buf, n, "%d%%", (int)c->battery_percent);
+      break;
+    case YES_READ_STEPS: {
+      const int steps = tl_steps_count_cached();
+      if (steps >= 10000) snprintf(buf, n, "%dk", steps / 1000);
+      else if (steps > 0) snprintf(buf, n, "%d", steps);
+      break;
+    }
+    case YES_READ_DATE: {
+      struct tm tm_loc;
+      if (yes_local_tm_now(c->loc, &tm_loc, NULL)) {
+        strftime(buf, n, "%b %e", &tm_loc);
+      }
+      break;
+    }
+    case YES_READ_WX_TEMP: {
+      int t_disp = (int)c->weather_temp_c10;
+      if (c->weather_is_f) {
+        const int32_t num = (int32_t)t_disp * 9;
+        const int32_t div = (num >= 0) ? ((num + 2) / 5) : ((num - 2) / 5);
+        t_disp = (int)(div + 320);
+      }
+      const int t_abs = t_disp < 0 ? -t_disp : t_disp;
+      snprintf(buf, n, "%s%d°", (t_disp < 0 ? "-" : ""), t_abs / 10);
+      break;
+    }
+    case YES_READ_WX_WIND: {
+      const int spd_abs = c->weather_wind_spd_x10 < 0 ? -c->weather_wind_spd_x10 : c->weather_wind_spd_x10;
+      const int idx = (int)(((c->weather_wind_dir_deg % 360) + 22) / 45) & 7;
+      snprintf(buf, n, "%s %d", yes_i18n_compass(idx), (spd_abs + 5) / 10);
+      break;
+    }
+    case YES_READ_WX_PRECIP: {
+      const int pr_abs = c->weather_precip_x10 < 0 ? -c->weather_precip_x10 : c->weather_precip_x10;
+      if (c->weather_precip_is_pct) snprintf(buf, n, "%d%%", pr_abs / 10);
+      else snprintf(buf, n, "%d.%d%s", pr_abs / 10, pr_abs % 10, c->weather_is_f ? "in" : "mm");
+      break;
+    }
+    case YES_READ_WX_UV:
+      snprintf(buf, n, "UV %d", ((int)c->weather_uv_x10 + 5) / 10);
+      break;
+    case YES_READ_WX_PRESSURE:
+      snprintf(buf, n, "%dhPa", ((int)c->weather_pressure_hpa_x10 + 5) / 10);
+      break;
+    case YES_READ_ALT: {
+      int32_t v = c->alt_m;
+      const bool neg = v < 0;
+      if (v < 0) v = -v;
+      int32_t disp = c->alt_is_ft ? (int32_t)((v * 3281 + 500) / 1000) : v;
+      snprintf(buf, n, "%s%ld%s", neg ? "-" : "", (long)disp, c->alt_is_ft ? "ft" : "m");
+      break;
+    }
+    case YES_READ_TIDE:
+      snprintf(buf, n, "%s", c->tide_next_is_high ? "High" : "Low");
+      break;
+    default:
+      if (id >= YES_READ_PLUGIN0 && id < YES_READ_PLUGIN0 + YES_PLUGIN_SLOT_COUNT && c->corners) {
+        snprintf(buf, n, "%s", c->corners->plugin_text[id - YES_READ_PLUGIN0]);
+      }
+      break;
+  }
+}
+
+// always_inline: Basalt's stack is tight once native weather/moon drawers run.
+static inline __attribute__((always_inline)) void draw_reading(const CornerCtx *c, uint8_t id) {
+  const bool native_tl = (c->corner_id == 0);
+  const bool native_tr = (c->corner_id == 1);
+  const bool native_bl = (c->corner_id == 2);
+  const bool native_br = (c->corner_id == 3);
+
+  if (id == YES_READ_BT && native_tl) { tl_draw_bt(c); return; }
+  if (id == YES_READ_BATTERY && native_tl) { tl_draw_batt(c); return; }
+  if (id == YES_READ_STEPS && native_tl) { tl_draw_steps(c); return; }
+  if (id == YES_READ_DATE && native_tr) {
+    draw_top_right_date(c, c->display_mode == YES_DISPLAY_MODE_MINIMALISM);
+    return;
+  }
+  if (native_bl) {
+    if (id == YES_READ_WX_TEMP) { wx_draw_temp(c); return; }
+    if (id == YES_READ_WX_WIND) { wx_draw_wind(c); return; }
+    if (id == YES_READ_WX_PRECIP) { wx_draw_precip(c); return; }
+    if (id == YES_READ_WX_UV) { wx_draw_uv(c); return; }
+    if (id == YES_READ_WX_PRESSURE) { wx_draw_pressure(c); return; }
+  }
+  if (native_br) {
+    if (id == YES_READ_TIDE) { br_draw_tide(c); return; }
+    if (id == YES_READ_ALT) { br_draw_alt(c); return; }
+    if (id == YES_READ_SUN) { br_draw_sun_cd(c); return; }
+    if (id == YES_READ_MOON) { br_draw_moon_cd(c); return; }
+    if (id == YES_READ_MOON_AGE) { br_draw_moon_age(c); return; }
+  }
+
+  static char buf[YES_PLUGIN_TEXT_LEN];
+  format_generic_reading(c, id, buf, sizeof(buf));
+  if (!buf[0] && (id == YES_READ_SUN || id == YES_READ_MOON || id == YES_READ_MOON_AGE)) {
+    if (id == YES_READ_SUN && c->sun_times && c->sun_times->valid) {
+      snprintf(buf, sizeof(buf), "Sun");
+    } else if (id == YES_READ_MOON && c->moon_times && c->moon_times->valid) {
+      snprintf(buf, sizeof(buf), "Moon");
+    } else if (id == YES_READ_MOON_AGE && c->have_phase) {
+      const int32_t days_x10000 = (int32_t)(((int64_t)c->moon_phase_e6 * 295306LL + 500000LL) / 1000000LL);
+      const int32_t days_x10 = (days_x10000 + 500) / 1000;
+      snprintf(buf, sizeof(buf), "%d.%dd", (int)(days_x10 / 10), (int)(days_x10 % 10));
+    }
+  }
+  draw_generic_corner_text(c, buf);
+}
+
+static inline __attribute__((always_inline)) void draw_configured_corner(CornerCtx *c, const char *spec, const char *fallback) {
+  static uint8_t ids[YES_CORNER_MAX_READINGS];
+  const int n = parse_corner_spec(corner_spec_or_default(spec, fallback), ids, YES_CORNER_MAX_READINGS);
+  if (n <= 0) return;
+
+  for (int i = 0; i < n; i++) {
+    if (reading_exclusive(c, ids[i]) && reading_available(c, ids[i])) {
+      draw_reading(c, ids[i]);
+      return;
+    }
+  }
+
+  static uint8_t avail[YES_CORNER_MAX_READINGS];
+  int an = 0;
+  for (int i = 0; i < n; i++) {
+    if (reading_available(c, ids[i])) avail[an++] = ids[i];
+  }
+  if (an <= 0) return;
+
+  const int cycle_sec = (c->ui_update_interval_sec == 10 || c->ui_update_interval_sec == 30 || c->ui_update_interval_sec == 60)
+    ? c->ui_update_interval_sec
+    : 5;
+  const int k = (int)((time(NULL) / cycle_sec) % (time_t)an);
+  draw_reading(c, avail[k]);
+}
+
 void yes_draw_corners(Layer *layer, GContext *ctx,
                       bool debug,
                       bool have_loc,
@@ -1967,6 +2180,7 @@ void yes_draw_corners(Layer *layer, GContext *ctx,
                       int16_t weather_wind_spd_x10,
                       int16_t weather_wind_dir_deg,
                       int16_t weather_precip_x10,
+                      bool weather_precip_is_pct,
                       int16_t weather_uv_x10,
                       int16_t weather_pressure_hpa_x10,
                       bool have_phase,
@@ -1975,7 +2189,8 @@ void yes_draw_corners(Layer *layer, GContext *ctx,
                       int display_mode,
                       const GeoLoc *loc,
                       const SunTimes *sun_times,
-                      const MoonTimes *moon_times) {
+                      const MoonTimes *moon_times,
+                      const YesCornerState *corners) {
   (void)layer;
   // Mirror the old behavior: no corners on debug or loading screen.
   if (debug) return;
@@ -1992,7 +2207,9 @@ void yes_draw_corners(Layer *layer, GContext *ctx,
   const int16_t corner_pad = scale_px(6, face_r);
 
   // Construct a shared context for slot implementations.
-  CornerCtx cc = (CornerCtx){
+  // Keep this off the stack: native weather/tide drawers already use a deep frame.
+  static CornerCtx cc;
+  cc = (CornerCtx){
     .ctx = ctx,
     .bounds = bounds,
     .face_r = face_r,
@@ -2017,6 +2234,7 @@ void yes_draw_corners(Layer *layer, GContext *ctx,
     .weather_wind_spd_x10 = weather_wind_spd_x10,
     .weather_wind_dir_deg = weather_wind_dir_deg,
     .weather_precip_x10 = weather_precip_x10,
+    .weather_precip_is_pct = weather_precip_is_pct,
     .weather_uv_x10 = weather_uv_x10,
     .weather_pressure_hpa_x10 = weather_pressure_hpa_x10,
     .battery_alert = battery_alert,
@@ -2028,47 +2246,18 @@ void yes_draw_corners(Layer *layer, GContext *ctx,
     .moon_times = moon_times,
     .min_dim = min_dim,
     .ui_update_interval_sec = ui_update_interval_sec,
+    .display_mode = display_mode,
+    .corners = corners,
   };
 
-  // Top-left slot
-  {
-    const SlotComp comps[] = {
-      { tl_avail_bt,    tl_draw_bt,    true  },
-      { tl_avail_batt,  tl_draw_batt,  false },
-      { tl_avail_steps, tl_draw_steps, false },
-    };
-    const int which = slot_pick_index(comps, (int)(sizeof(comps) / sizeof(comps[0])), &cc, time(NULL));
-    if (which >= 0) comps[which].draw(&cc);
-  }
-
-  // Top-right: full date+year in Normal; month+day only in Minimalism.
-  draw_top_right_date(&cc, display_mode == YES_DISPLAY_MODE_MINIMALISM);
-
-  // Bottom-left weather slot
-  if (have_weather) {
-    const SlotComp comps[] = {
-      { wx_avail_temp,   wx_draw_temp,     false },
-      { wx_avail_wind,   wx_draw_wind,     false },
-      { wx_avail_precip, wx_draw_precip,   false },
-      { wx_avail_uv,     wx_draw_uv,       false },
-      { wx_avail_p,      wx_draw_pressure, false },
-    };
-    const int which = slot_pick_index(comps, (int)(sizeof(comps) / sizeof(comps[0])), &cc, time(NULL));
-    if (which >= 0) comps[which].draw(&cc);
-  }
-
-  // Bottom-right slot
-  {
-    const SlotComp comps[] = {
-      { br_avail_tide, br_draw_tide,     true  },
-      { br_avail_alt,  br_draw_alt,      false },
-      { br_avail_sun,  br_draw_sun_cd,   false },
-      { br_avail_moon, br_draw_moon_cd,  false },
-      { br_avail_age,  br_draw_moon_age, false },
-    };
-    const int which = slot_pick_index(comps, (int)(sizeof(comps) / sizeof(comps[0])), &cc, time(NULL));
-    if (which >= 0) comps[which].draw(&cc);
-  }
+  cc.corner_id = 0;
+  draw_configured_corner(&cc, corners ? corners->tl : NULL, YES_CORNER_DEFAULT_TL);
+  cc.corner_id = 1;
+  draw_configured_corner(&cc, corners ? corners->tr : NULL, YES_CORNER_DEFAULT_TR);
+  cc.corner_id = 2;
+  draw_configured_corner(&cc, corners ? corners->bl : NULL, YES_CORNER_DEFAULT_BL);
+  cc.corner_id = 3;
+  draw_configured_corner(&cc, corners ? corners->br : NULL, YES_CORNER_DEFAULT_BR);
 }
 #else
 void yes_draw_corners(Layer *layer, GContext *ctx,
@@ -2095,6 +2284,7 @@ void yes_draw_corners(Layer *layer, GContext *ctx,
                       int16_t weather_wind_spd_x10,
                       int16_t weather_wind_dir_deg,
                       int16_t weather_precip_x10,
+                      bool weather_precip_is_pct,
                       int16_t weather_uv_x10,
                       int16_t weather_pressure_hpa_x10,
                       bool have_phase,
@@ -2103,16 +2293,18 @@ void yes_draw_corners(Layer *layer, GContext *ctx,
                       int display_mode,
                       const GeoLoc *loc,
                       const SunTimes *sun_times,
-                      const MoonTimes *moon_times) {
+                      const MoonTimes *moon_times,
+                      const YesCornerState *corners) {
   (void)layer; (void)ctx; (void)debug; (void)have_loc; (void)have_sun; (void)have_moon;
   (void)have_tide; (void)tide_last_unix; (void)tide_next_unix; (void)tide_next_is_high; (void)tide_level_x10; (void)tide_level_is_ft;
   (void)alt_valid; (void)alt_m; (void)alt_is_ft;
   (void)battery_alert; (void)battery_percent;
   (void)have_weather; (void)weather_temp_c10; (void)weather_code; (void)weather_is_day; (void)weather_is_f;
-  (void)weather_wind_spd_x10; (void)weather_wind_dir_deg; (void)weather_precip_x10; (void)weather_uv_x10; (void)weather_pressure_hpa_x10;
+  (void)weather_wind_spd_x10; (void)weather_wind_dir_deg; (void)weather_precip_x10; (void)weather_precip_is_pct;
+  (void)weather_uv_x10; (void)weather_pressure_hpa_x10;
   (void)have_phase; (void)moon_phase_e6;
   (void)ui_update_interval_sec; (void)display_mode;
-  (void)loc; (void)sun_times; (void)moon_times;
+  (void)loc; (void)sun_times; (void)moon_times; (void)corners;
 }
 #endif
 

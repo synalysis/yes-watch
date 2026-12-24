@@ -76,7 +76,8 @@ const sandbox = {
   String,
   Number,
   Array,
-  Object
+  Object,
+  Promise
 };
 
 let source = fs.readFileSync(pkjsPath, 'utf8');
@@ -95,7 +96,11 @@ let html = sandbox.configHtml(
   ui.unitsMode,
   ui.uiUpdateIntervalSec,
   ui.language,
-  ui.locationDisplay
+  ui.displayMode,
+  ui.twilightMode,
+  ui.locationDisplay,
+  ui.cornerConfig,
+  ui.availablePluginReadings
 );
 
 if (!emulatorMode) {
